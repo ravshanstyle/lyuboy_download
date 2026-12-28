@@ -16,14 +16,19 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
 )
 from dotenv import load_dotenv
 import yt_dlp
 
+from texts import LANGUAGES, TEXTS
+
 load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip().removeprefix("https://t.me/").lstrip("@")
 MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
 MAX_CONCURRENT_DOWNLOADS = 3
 MAX_CACHED_URLS = 2000
@@ -34,6 +39,37 @@ URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 dp = Dispatcher()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 url_cache: OrderedDict[str, str] = OrderedDict()
+# Kept in memory: after a restart the Telegram app language is used again.
+user_languages: dict[int, str] = {}
+
+
+def get_lang(user) -> str:
+    if user.id in user_languages:
+        return user_languages[user.id]
+    code = (user.language_code or "").split("-")[0]
+    return code if code in LANGUAGES else "uz"
+
+
+def build_menu_keyboard(lang: str) -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text=TEXTS[lang]["btn_admin"]),
+                KeyboardButton(text=TEXTS[lang]["btn_language"]),
+            ]
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+
+def build_language_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=name, callback_data=f"lang:{code}")]
+            for code, name in LANGUAGES.items()
+        ]
+    )
 
 
 def save_url(url: str) -> str:
@@ -44,12 +80,12 @@ def save_url(url: str) -> str:
     return req_id
 
 
-def build_format_keyboard(req_id: str) -> InlineKeyboardMarkup:
+def build_format_keyboard(req_id: str, lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🎬 Video (MP4)", callback_data=f"dl:video:{req_id}"),
-                InlineKeyboardButton(text="🎵 Audio (MP3)", callback_data=f"dl:audio:{req_id}"),
+                InlineKeyboardButton(text=TEXTS[lang]["btn_video"], callback_data=f"dl:video:{req_id}"),
+                InlineKeyboardButton(text=TEXTS[lang]["btn_audio"], callback_data=f"dl:audio:{req_id}"),
             ]
         ]
     )
@@ -119,25 +155,77 @@ def download_media_sync(url: str, mode: str, temp_dir: str) -> tuple[str, str]:
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message) -> None:
+    lang = get_lang(message.from_user)
     await message.answer(
-        "Salom! 👋 Send me a link from **YouTube, Likee, X (Twitter), Facebook, "
-        "Instagram, or TikTok**, and choose Video or Audio.",
+        TEXTS[lang]["start"],
         parse_mode="Markdown",
+        reply_markup=build_menu_keyboard(lang),
+    )
+
+
+@dp.message(F.text.in_({t["btn_admin"] for t in TEXTS.values()}))
+async def contact_admin(message: Message) -> None:
+    lang = get_lang(message.from_user)
+    if not ADMIN_USERNAME:
+        await message.answer(TEXTS[lang]["admin_missing"])
+        return
+
+    await message.answer(
+        TEXTS[lang]["admin"],
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text=TEXTS[lang]["btn_write_admin"],
+                        url=f"https://t.me/{ADMIN_USERNAME}",
+                    )
+                ]
+            ]
+        ),
+    )
+
+
+@dp.message(F.text.in_({t["btn_language"] for t in TEXTS.values()}))
+async def choose_language(message: Message) -> None:
+    lang = get_lang(message.from_user)
+    await message.answer(
+        TEXTS[lang]["choose_language"],
+        reply_markup=build_language_keyboard(),
+    )
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def handle_language_callback(callback: CallbackQuery) -> None:
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+
+    lang = callback.data.split(":", maxsplit=1)[1]
+    if lang not in LANGUAGES:
+        return
+
+    user_languages[callback.from_user.id] = lang
+    # A new message is needed to replace the menu buttons at the bottom.
+    await callback.message.answer(
+        TEXTS[lang]["language_set"],
+        reply_markup=build_menu_keyboard(lang),
     )
 
 
 @dp.message(F.text)
 async def handle_link(message: Message) -> None:
+    lang = get_lang(message.from_user)
     match = URL_PATTERN.search(message.text)
     if not match:
-        await message.answer("Please send a valid link starting with http:// or https://")
+        await message.answer(TEXTS[lang]["invalid_link"])
         return
 
     url = match.group(0)
     req_id = save_url(url)
     await message.reply(
-        "Choose download format:",
-        reply_markup=build_format_keyboard(req_id),
+        TEXTS[lang]["choose_format"],
+        reply_markup=build_format_keyboard(req_id, lang),
     )
 
 
@@ -154,13 +242,14 @@ async def handle_download_callback(callback: CallbackQuery) -> None:
 
     _, mode, req_id = parts
     url = url_cache.get(req_id)
+    lang = get_lang(callback.from_user)
 
     if not url:
-        await safe_edit(callback.message, "⏳ Link expired. Please send the link again.")
+        await safe_edit(callback.message, TEXTS[lang]["expired"])
         return
 
     status_msg = await callback.message.edit_text(
-        f"⏳ Downloading {'audio' if mode == 'audio' else 'video'}... please wait."
+        TEXTS[lang]["downloading_audio" if mode == "audio" else "downloading_video"]
     )
 
     try:
@@ -175,11 +264,11 @@ async def handle_download_callback(callback: CallbackQuery) -> None:
                     size_mb = file_size / (1024 * 1024)
                     await safe_edit(
                         status_msg,
-                        f"❌ File is {size_mb:.1f} MB, which exceeds Telegram's 50 MB bot limit.",
+                        TEXTS[lang]["too_large"].format(size=size_mb),
                     )
                     return
 
-                await safe_edit(status_msg, "📤 Uploading to Telegram...")
+                await safe_edit(status_msg, TEXTS[lang]["uploading"])
 
                 if mode == "audio":
                     await callback.bot.send_chat_action(
@@ -211,17 +300,17 @@ async def handle_download_callback(callback: CallbackQuery) -> None:
         logging.warning("yt-dlp failed for %s: %s", url, e)
         await safe_edit(
             status_msg,
-            "❌ Could not download this media. The post may be private, deleted, or blocked.",
+            TEXTS[lang]["download_failed"],
         )
     except TelegramNetworkError as e:
         logging.warning("Telegram network error for %s: %s", url, e)
         await safe_edit(
             status_msg,
-            "❌ Network error while uploading to Telegram. Please try again in a moment.",
+            TEXTS[lang]["network_error"],
         )
     except Exception as e:
         logging.exception("Unexpected error processing %s", url)
-        await safe_edit(status_msg, f"❌ Error: {type(e).__name__}")
+        await safe_edit(status_msg, TEXTS[lang]["error"].format(name=type(e).__name__))
 
 
 async def main() -> None:
