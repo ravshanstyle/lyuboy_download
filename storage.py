@@ -1,0 +1,75 @@
+"""SQLite storage for playlists, language choices and the admin chat."""
+
+import os
+import sqlite3
+
+# Railway sets RAILWAY_VOLUME_MOUNT_PATH when a volume is attached. Without one
+# the database is lost on every redeploy.
+DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data"
+os.makedirs(DATA_DIR, exist_ok=True)
+
+db = sqlite3.connect(os.path.join(DATA_DIR, "bot.db"))
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS playlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        file_unique_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        UNIQUE (user_id, file_unique_id)
+    );
+    CREATE TABLE IF NOT EXISTS languages (user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """
+)
+
+
+def add_item(user_id: int, kind: str, file_id: str, file_unique_id: str, title: str) -> bool:
+    """Return False if the file is already in the user's playlist."""
+    with db:
+        cur = db.execute(
+            "INSERT OR IGNORE INTO playlist (user_id, kind, file_id, file_unique_id, title) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (user_id, kind, file_id, file_unique_id, title),
+        )
+    return cur.rowcount == 1
+
+
+def list_items(user_id: int) -> list[tuple[int, str]]:
+    return db.execute(
+        "SELECT id, title FROM playlist WHERE user_id = ? ORDER BY id DESC", (user_id,)
+    ).fetchall()
+
+
+def get_item(user_id: int, item_id: int) -> tuple[str, str, str] | None:
+    return db.execute(
+        "SELECT kind, file_id, title FROM playlist WHERE user_id = ? AND id = ?",
+        (user_id, item_id),
+    ).fetchone()
+
+
+def delete_item(user_id: int, item_id: int) -> None:
+    with db:
+        db.execute("DELETE FROM playlist WHERE user_id = ? AND id = ?", (user_id, item_id))
+
+
+def get_language(user_id: int) -> str | None:
+    row = db.execute("SELECT lang FROM languages WHERE user_id = ?", (user_id,)).fetchone()
+    return row[0] if row else None
+
+
+def set_language(user_id: int, lang: str) -> None:
+    with db:
+        db.execute("INSERT OR REPLACE INTO languages VALUES (?, ?)", (user_id, lang))
+
+
+def get_setting(key: str) -> str | None:
+    row = db.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def set_setting(key: str, value: str) -> None:
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
