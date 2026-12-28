@@ -23,6 +23,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 import yt_dlp
 
+import storage
 from texts import LANGUAGES, TEXTS
 
 load_dotenv()
@@ -30,7 +31,7 @@ load_dotenv()
 TOKEN = os.getenv("BOT_TOKEN")
 # The admin's username is never shown to users; messages are relayed by the bot.
 ADMIN_USERNAME = "ravshanstyle"
-# Optional. Without it the admin has to send /start again after every restart.
+# Optional. Otherwise the chat is remembered when the admin sends /start.
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 # First line of every relayed message, so a reply still finds the user after a restart.
 RELAY_HEADER = re.compile(r"^📩 ID: (\d+)\n")
@@ -44,15 +45,15 @@ URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 dp = Dispatcher()
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 url_cache: OrderedDict[str, str] = OrderedDict()
-# Kept in memory: after a restart the Telegram app language is used again.
-user_languages: dict[int, str] = {}
-admin_chat_id: int | None = int(ADMIN_ID) if ADMIN_ID.isdigit() else None
+PLAYLIST_PAGE_SIZE = 8
+_saved_admin = ADMIN_ID or storage.get_setting("admin_chat_id") or ""
+admin_chat_id: int | None = int(_saved_admin) if _saved_admin.isdigit() else None
 waiting_for_admin: set[int] = set()
 
 
 def get_lang(user) -> str:
-    if user.id in user_languages:
-        return user_languages[user.id]
+    if saved := storage.get_language(user.id):
+        return saved
     code = (user.language_code or "").split("-")[0]
     return code if code in LANGUAGES else "uz"
 
@@ -60,6 +61,7 @@ def get_lang(user) -> str:
 def build_menu_keyboard(lang: str) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
+            [KeyboardButton(text=TEXTS[lang]["btn_playlist"])],
             [
                 KeyboardButton(text=TEXTS[lang]["btn_admin"]),
                 KeyboardButton(text=TEXTS[lang]["btn_language"]),
@@ -68,6 +70,35 @@ def build_menu_keyboard(lang: str) -> ReplyKeyboardMarkup:
         resize_keyboard=True,
         is_persistent=True,
     )
+
+
+def build_favorite_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=TEXTS[lang]["btn_favorite"], callback_data="fav")]
+        ]
+    )
+
+
+def build_playlist_keyboard(items: list[tuple[int, str]], page: int) -> InlineKeyboardMarkup:
+    pages = (len(items) - 1) // PLAYLIST_PAGE_SIZE + 1
+    page = max(0, min(page, pages - 1))
+    first = page * PLAYLIST_PAGE_SIZE
+    rows = [
+        [
+            InlineKeyboardButton(text=f"▶️ {title[:40]}", callback_data=f"pl:play:{item_id}:{page}"),
+            InlineKeyboardButton(text="❌", callback_data=f"pl:del:{item_id}:{page}"),
+        ]
+        for item_id, title in items[first : first + PLAYLIST_PAGE_SIZE]
+    ]
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"pl:page:0:{page - 1}"))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="➡️", callback_data=f"pl:page:0:{page + 1}"))
+        rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_language_keyboard() -> InlineKeyboardMarkup:
@@ -173,6 +204,7 @@ async def cmd_start(message: Message) -> None:
 
     if (message.from_user.username or "").lower() == ADMIN_USERNAME:
         admin_chat_id = message.chat.id
+        storage.set_setting("admin_chat_id", str(admin_chat_id))
         await message.answer(
             "✅ Siz admin sifatida ulandingiz. Foydalanuvchi xabarlari shu yerga keladi, "
             "javob berish uchun xabarga Reply qiling.\n\n"
@@ -195,7 +227,7 @@ def is_admin_reply(message: Message) -> bool:
 async def send_admin_reply(message: Message) -> None:
     original = message.reply_to_message
     user_id = int(RELAY_HEADER.match(original.text or original.caption).group(1))
-    lang = user_languages.get(user_id, "uz")
+    lang = storage.get_language(user_id) or "uz"
     try:
         await message.bot.send_message(user_id, TEXTS[lang]["admin_reply"])
         await message.copy_to(user_id)
@@ -234,12 +266,76 @@ async def handle_language_callback(callback: CallbackQuery) -> None:
     if lang not in LANGUAGES:
         return
 
-    user_languages[callback.from_user.id] = lang
+    storage.set_language(callback.from_user.id, lang)
     # A new message is needed to replace the menu buttons at the bottom.
     await callback.message.answer(
         TEXTS[lang]["language_set"],
         reply_markup=build_menu_keyboard(lang),
     )
+
+
+@dp.message(F.text.in_({t["btn_playlist"] for t in TEXTS.values()}))
+async def show_playlist(message: Message) -> None:
+    waiting_for_admin.discard(message.from_user.id)
+    lang = get_lang(message.from_user)
+    items = storage.list_items(message.from_user.id)
+    if not items:
+        await message.answer(TEXTS[lang]["playlist_empty"])
+        return
+    await message.answer(
+        TEXTS[lang]["playlist_title"], reply_markup=build_playlist_keyboard(items, 0)
+    )
+
+
+@dp.callback_query(F.data == "fav")
+async def add_favorite(callback: CallbackQuery) -> None:
+    lang = get_lang(callback.from_user)
+    message = callback.message
+    # Telegram may turn a video without sound into an animation or a document.
+    for kind in ("audio", "video", "animation", "document"):
+        media = getattr(message, kind, None)
+        if media:
+            break
+    else:
+        await callback.answer()
+        return
+
+    title = (message.caption or "").split("\n")[0].lstrip("🎵🎬 ") or "Media"
+    added = storage.add_item(
+        callback.from_user.id, kind, media.file_id, media.file_unique_id, title[:100]
+    )
+    await callback.answer(TEXTS[lang]["favorite_added" if added else "favorite_exists"])
+
+
+@dp.callback_query(F.data.startswith("pl:"))
+async def handle_playlist_callback(callback: CallbackQuery) -> None:
+    _, action, item_id, page = callback.data.split(":")
+    user_id = callback.from_user.id
+    lang = get_lang(callback.from_user)
+
+    if action == "play":
+        item = storage.get_item(user_id, int(item_id))
+        await callback.answer()
+        if item:
+            kind, file_id, title = item
+            send = getattr(callback.message, f"answer_{kind}")
+            await send(file_id, caption=f"{title}\n\n@Lyuboy_yuklabot")
+        return
+
+    if action == "del":
+        storage.delete_item(user_id, int(item_id))
+    await callback.answer()
+
+    items = storage.list_items(user_id)
+    if not items:
+        await safe_edit(callback.message, TEXTS[lang]["playlist_empty"])
+        return
+    try:
+        await callback.message.edit_reply_markup(
+            reply_markup=build_playlist_keyboard(items, int(page))
+        )
+    except Exception:
+        pass
 
 
 @dp.message(lambda message: message.from_user.id in waiting_for_admin)
@@ -335,6 +431,7 @@ async def handle_download_callback(callback: CallbackQuery) -> None:
                         title=title[:64],
                         caption=f"🎵 {title[:950]}\n\n@Lyuboy_yuklabot",
                         request_timeout=UPLOAD_TIMEOUT,
+                        reply_markup=build_favorite_keyboard(lang),
                     )
                 else:
                     await callback.bot.send_chat_action(
@@ -345,6 +442,7 @@ async def handle_download_callback(callback: CallbackQuery) -> None:
                         caption=f"🎬 {title[:950]}\n\n@Lyuboy_yuklabot",
                         supports_streaming=True,
                         request_timeout=UPLOAD_TIMEOUT,
+                        reply_markup=build_favorite_keyboard(lang),
                     )
 
         try:

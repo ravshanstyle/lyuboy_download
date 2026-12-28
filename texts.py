@@ -4,6 +4,12 @@ LANGUAGES = {"uz": "🇺🇿 O'zbekcha", "ru": "🇷🇺 Русский", "en": 
 
 TEXTS = {
     "uz": {
+        "btn_playlist": '🎧 Mening playlistim',
+        "btn_favorite": "⭐ Playlistga qo'shish",
+        "favorite_added": "✅ Playlistga qo'shildi",
+        "favorite_exists": 'Bu allaqachon playlistda bor',
+        "playlist_title": '🎧 Sizning playlistingiz:',
+        "playlist_empty": "Playlist bo'sh. Yuklangan musiqa yoki video ostidagi ⭐ tugmasini bosing.",
         "start": 'Salom! 👋 **YouTube, Likee, X (Twitter), Facebook, Instagram yoki TikTok** havolasini yuboring va Video yoki Audio tanlang.',
         "btn_admin": "👤 Admin bilan bog'lanish",
         "btn_language": "🌐 Tilni o'zgartirish",
@@ -27,6 +33,12 @@ TEXTS = {
         "error": '❌ Xato: {name}',
     },
     "ru": {
+        "btn_playlist": '🎧 Мой плейлист',
+        "btn_favorite": '⭐ Добавить в плейлист',
+        "favorite_added": '✅ Добавлено в плейлист',
+        "favorite_exists": 'Уже есть в плейлисте',
+        "playlist_title": '🎧 Ваш плейлист:',
+        "playlist_empty": 'Плейлист пуст. Нажмите ⭐ под скачанной музыкой или видео.',
         "start": 'Привет! 👋 Отправьте ссылку из **YouTube, Likee, X (Twitter), Facebook, Instagram или TikTok** и выберите Видео или Аудио.',
         "btn_admin": '👤 Связаться с админом',
         "btn_language": '🌐 Сменить язык',
@@ -50,6 +62,12 @@ TEXTS = {
         "error": '❌ Ошибка: {name}',
     },
     "en": {
+        "btn_playlist": '🎧 My playlist',
+        "btn_favorite": '⭐ Add to playlist',
+        "favorite_added": '✅ Added to your playlist',
+        "favorite_exists": 'Already in your playlist',
+        "playlist_title": '🎧 Your playlist:',
+        "playlist_empty": 'Your playlist is empty. Tap ⭐ under a downloaded song or video.',
         "start": 'Hello! 👋 Send me a link from **YouTube, Likee, X (Twitter), Facebook, Instagram, or TikTok**, and choose Video or Audio.',
         "btn_admin": '👤 Contact admin',
         "btn_language": '🌐 Change language',
