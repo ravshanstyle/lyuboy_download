@@ -1,0 +1,173 @@
+"""Link preview, format choices and downloading with yt-dlp."""
+
+import os
+from dataclasses import dataclass
+
+import yt_dlp
+
+MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
+QUALITIES = (1080, 720, 480, 360)
+# The "auto" video choice prefers something that fits in Telegram's limit.
+AUTO_FORMAT = (
+    "bestvideo[ext=mp4][filesize<45M]+bestaudio[ext=m4a]/"
+    "best[ext=mp4][filesize<48M]/"
+    "best[filesize<48M]/"
+    "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
+)
+
+
+@dataclass(frozen=True)
+class Option:
+    code: str  # short id used in button data
+    kind: str  # "video" or "audio"
+    label: str
+    format: str
+    bitrate: str = ""  # MP3 bitrate; empty keeps the original audio
+    size: int | None = None  # estimated bytes
+
+
+@dataclass(frozen=True)
+class Preview:
+    title: str
+    platform: str
+    duration: int | None
+    thumbnail: str | None
+    options: list[Option]
+
+
+def _base_options(url: str) -> dict:
+    opts = {"noplaylist": True, "playlist_items": "1", "quiet": True, "no_warnings": True}
+    if "instagram.com" in url.lower() and os.path.exists("cookies.txt"):
+        opts["cookiefile"] = "cookies.txt"
+    return opts
+
+
+def _size(fmt: dict, duration: float | None) -> int | None:
+    if size := fmt.get("filesize") or fmt.get("filesize_approx"):
+        return int(size)
+    if duration and fmt.get("tbr"):
+        return int(fmt["tbr"] * 1000 / 8 * duration)
+    return None
+
+
+def _quality(fmt: dict) -> int | None:
+    # The short side, so a vertical 1080x1920 video counts as 1080p.
+    sides = [s for s in (fmt.get("width"), fmt.get("height")) if s]
+    return min(sides) if sides else None
+
+
+def build_options(info: dict) -> list[Option]:
+    """Only offer what the source says it has."""
+    duration = info.get("duration")
+    formats = info.get("formats") or [info]
+    videos = [f for f in formats if f.get("vcodec") != "none" and _quality(f)]
+    audios = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") != "none"]
+    best_audio = max(audios, key=lambda f: f.get("abr") or f.get("tbr") or 0, default=None)
+
+    options = [Option("vauto", "video", "auto", AUTO_FORMAT)]
+    for quality in QUALITIES:
+        # Sources label e.g. 718 or 1078 lines; treat them as 720p and 1080p.
+        matching = [f for f in videos if quality - 8 <= _quality(f) <= quality + 8]
+        if not matching:
+            continue
+        fmt = max(
+            matching,
+            key=lambda f: (
+                f.get("ext") == "mp4",
+                str(f.get("vcodec")).startswith(("avc", "h264")),
+                f.get("tbr") or 0,
+            ),
+        )
+        fid = fmt["format_id"]
+        size = _size(fmt, duration)
+        if fmt.get("acodec") == "none":
+            selector = f"{fid}+ba[ext=m4a]/{fid}+ba/{fid}"
+            audio_size = _size(best_audio, duration) if best_audio else None
+            size = size + (audio_size or 0) if size else None
+        else:
+            selector = fid
+        options.append(Option(f"v{quality}", "video", f"{quality}p", selector, size=size))
+
+    has_audio = best_audio or any(f.get("acodec") != "none" for f in formats)
+    if not has_audio:
+        return options
+
+    def mp3_size(kbps: int) -> int | None:
+        return int(kbps * 1000 / 8 * duration) if duration else None
+
+    bitrates = ["128", "192"]
+    # 320 kbps only makes sense when the source audio is really that rich.
+    if best_audio and (best_audio.get("abr") or 0) >= 256:
+        bitrates.append("320")
+    for kbps in bitrates:
+        options.append(
+            Option(f"a{kbps}", "audio", f"MP3 {kbps}", "bestaudio/best", kbps, mp3_size(int(kbps)))
+        )
+    m4a = [f for f in audios if f.get("ext") == "m4a"]
+    if m4a:
+        fmt = max(m4a, key=lambda f: f.get("abr") or f.get("tbr") or 0)
+        options.append(
+            Option("am4a", "audio", "M4A", "bestaudio[ext=m4a]", size=_size(fmt, duration))
+        )
+    return options
+
+
+def probe_sync(url: str) -> Preview:
+    with yt_dlp.YoutubeDL(_base_options(url)) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if "entries" in info:
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            raise yt_dlp.utils.DownloadError("No media found")
+        info = entries[0]
+    duration = info.get("duration")
+    return Preview(
+        title=info.get("title") or "Media",
+        platform=info.get("extractor_key") or "Web",
+        duration=int(duration) if duration else None,
+        thumbnail=info.get("thumbnail"),
+        options=build_options(info),
+    )
+
+
+def download_sync(url: str, option: Option, temp_dir: str) -> tuple[str, str]:
+    opts = _base_options(url) | {
+        "outtmpl": os.path.join(temp_dir, "%(id)s.%(ext)s"),
+        "format": option.format,
+    }
+    if option.kind == "video":
+        opts["merge_output_format"] = "mp4"
+    elif option.bitrate:
+        opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": option.bitrate,
+            }
+        ]
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+    if "entries" in info:
+        info = next((e for e in info["entries"] if e), info)
+
+    files = [e.path for e in os.scandir(temp_dir) if e.is_file()]
+    if not files:
+        raise FileNotFoundError("Download completed, but no output file was found.")
+    expected = ".mp4" if option.kind == "video" else ".mp3" if option.bitrate else ".m4a"
+    preferred = [f for f in files if f.lower().endswith(expected)]
+    return max(preferred or files, key=os.path.getsize), info.get("title") or "Media"
+
+
+def failure_reason(error: Exception) -> str:
+    """Map a yt-dlp error to a text key."""
+    message = str(error).lower()
+    for key, needles in (
+        ("fail_format", ("requested format is not available",)),
+        ("fail_login", ("private", "log in", "login", "sign in", "cookies")),
+        ("fail_unsupported", ("unsupported url",)),
+        ("fail_gone", ("unavailable", "removed", "deleted", "http error 404")),
+    ):
+        if any(n in message for n in needles):
+            return key
+    return "download_failed"

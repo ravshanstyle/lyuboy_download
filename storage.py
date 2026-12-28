@@ -1,4 +1,4 @@
-"""SQLite storage for playlists, language choices and the admin chat."""
+"""SQLite storage for playlists, download history, language choices and the admin chat."""
 
 import os
 import sqlite3
@@ -19,6 +19,19 @@ db.executescript(
         file_unique_id TEXT NOT NULL,
         title TEXT NOT NULL,
         UNIQUE (user_id, file_unique_id)
+    );
+    CREATE TABLE IF NOT EXISTS history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        label TEXT NOT NULL,
+        format TEXT NOT NULL,
+        bitrate TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE IF NOT EXISTS languages (user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -73,3 +86,55 @@ def get_setting(key: str) -> str | None:
 def set_setting(key: str, value: str) -> None:
     with db:
         db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, value))
+
+
+HISTORY_LIMIT = 50
+
+
+def add_history(user_id: int, url: str, title: str, platform: str,
+                kind: str, label: str, format: str, bitrate: str) -> int:
+    with db:
+        cur = db.execute(
+            "INSERT INTO history (user_id, url, title, platform, kind, label, format, bitrate) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, url, title, platform, kind, label, format, bitrate),
+        )
+        db.execute(
+            "DELETE FROM history WHERE user_id = ? AND id NOT IN "
+            "(SELECT id FROM history WHERE user_id = ? ORDER BY id DESC LIMIT ?)",
+            (user_id, user_id, HISTORY_LIMIT),
+        )
+    return cur.lastrowid
+
+
+def finish_history(history_id: int, status: str) -> None:
+    with db:
+        db.execute("UPDATE history SET status = ? WHERE id = ?", (status, history_id))
+
+
+def fail_interrupted() -> None:
+    """Requests still pending at startup were cut off by a restart."""
+    with db:
+        db.execute("UPDATE history SET status = 'failed' WHERE status = 'pending'")
+
+
+def list_history(user_id: int, limit: int = 8) -> list[tuple]:
+    return db.execute(
+        "SELECT id, title, platform, label, status, created FROM history "
+        "WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+        (user_id, limit),
+    ).fetchall()
+
+
+def get_history(user_id: int, history_id: int) -> tuple | None:
+    return db.execute(
+        "SELECT url, title, platform, kind, label, format, bitrate FROM history "
+        "WHERE user_id = ? AND id = ?",
+        (user_id, history_id),
+    ).fetchone()
+
+
+def clear_history(user_id: int) -> None:
+    """Pending requests stay, so they can still be followed."""
+    with db:
+        db.execute("DELETE FROM history WHERE user_id = ? AND status != 'pending'", (user_id,))
