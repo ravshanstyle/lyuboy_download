@@ -1,10 +1,11 @@
-﻿import asyncio
+import asyncio
 from collections import OrderedDict
 import logging
 import os
 import re
 import tempfile
 import uuid
+from dataclasses import dataclass
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -23,7 +24,9 @@ from aiogram.types import (
 from dotenv import load_dotenv
 import yt_dlp
 
+import media
 import storage
+from download_queue import DownloadQueue, Ticket
 from texts import LANGUAGES, TEXTS
 
 load_dotenv()
@@ -35,16 +38,27 @@ ADMIN_USERNAME = "ravshanstyle"
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 # First line of every relayed message, so a reply still finds the user after a restart.
 RELAY_HEADER = re.compile(r"^📩 ID: (\d+)\n")
-MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
 MAX_CONCURRENT_DOWNLOADS = 3
+MAX_PENDING_PER_USER = 5
 MAX_CACHED_URLS = 2000
 UPLOAD_TIMEOUT = 300  # 5 minutes for slower connections
 
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 
 dp = Dispatcher()
-download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
-url_cache: OrderedDict[str, str] = OrderedDict()
+download_queue = DownloadQueue(MAX_CONCURRENT_DOWNLOADS)
+probe_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+
+@dataclass
+class Request:
+    url: str
+    preview: media.Preview
+
+
+request_cache: OrderedDict[str, Request] = OrderedDict()
+# Requests that are still waiting, by history id, so they can be cancelled.
+tickets: dict[int, Ticket] = {}
 PLAYLIST_PAGE_SIZE = 8
 _saved_admin = ADMIN_ID or storage.get_setting("admin_chat_id") or ""
 admin_chat_id: int | None = int(_saved_admin) if _saved_admin.isdigit() else None
@@ -61,7 +75,10 @@ def get_lang(user) -> str:
 def build_menu_keyboard(lang: str) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=TEXTS[lang]["btn_playlist"])],
+            [
+                KeyboardButton(text=TEXTS[lang]["btn_playlist"]),
+                KeyboardButton(text=TEXTS[lang]["btn_history"]),
+            ],
             [
                 KeyboardButton(text=TEXTS[lang]["btn_admin"]),
                 KeyboardButton(text=TEXTS[lang]["btn_language"]),
@@ -110,23 +127,50 @@ def build_language_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def save_url(url: str) -> str:
+def save_request(request: Request) -> str:
     req_id = uuid.uuid4().hex[:12]
-    url_cache[req_id] = url
-    if len(url_cache) > MAX_CACHED_URLS:
-        url_cache.popitem(last=False)
+    request_cache[req_id] = request
+    if len(request_cache) > MAX_CACHED_URLS:
+        request_cache.popitem(last=False)
     return req_id
 
 
-def build_format_keyboard(req_id: str, lang: str) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text=TEXTS[lang]["btn_video"], callback_data=f"dl:video:{req_id}"),
-                InlineKeyboardButton(text=TEXTS[lang]["btn_audio"], callback_data=f"dl:audio:{req_id}"),
-            ]
-        ]
+def too_big(option: media.Option) -> bool:
+    return bool(option.size and option.size > media.MAX_TELEGRAM_SIZE)
+
+
+def option_text(option: media.Option, lang: str) -> str:
+    text = TEXTS[lang]["btn_auto"] if option.code == "vauto" else (
+        f"{'🎬' if option.kind == 'video' else '🎵'} {option.label}"
     )
+    if option.size:
+        text += f" · ~{max(1, round(option.size / (1024 * 1024)))} MB"
+    return f"{text} ⚠️" if too_big(option) else text
+
+
+def build_format_keyboard(req_id: str, options: list[media.Option], lang: str) -> InlineKeyboardMarkup:
+    rows = []
+    for kind in ("video", "audio"):
+        buttons = [
+            InlineKeyboardButton(text=option_text(o, lang), callback_data=f"dl:{o.code}:{req_id}")
+            for o in options
+            if o.kind == kind
+        ]
+        rows += [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def preview_text(preview: media.Preview, lang: str) -> str:
+    lines = [preview.title[:700], f"🌐 {preview.platform}"]
+    if preview.duration:
+        minutes, seconds = divmod(preview.duration, 60)
+        hours, minutes = divmod(minutes, 60)
+        clock = f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+        lines.append(f"⏱ {TEXTS[lang]['duration']}: {clock}")
+    lines += ["", TEXTS[lang]["choose_format"]]
+    if any(too_big(o) for o in preview.options):
+        lines.append(TEXTS[lang]["size_warning"])
+    return "\n".join(lines)
 
 
 async def safe_edit(msg: Message, text: str) -> None:
@@ -134,61 +178,6 @@ async def safe_edit(msg: Message, text: str) -> None:
         await msg.edit_text(text)
     except Exception:
         pass
-
-
-def download_media_sync(url: str, mode: str, temp_dir: str) -> tuple[str, str]:
-    outtmpl = os.path.join(temp_dir, "%(id)s.%(ext)s")
-
-    if mode == "audio":
-        ydl_opts = {
-            "outtmpl": outtmpl,
-            "format": "bestaudio/best",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ],
-        }
-    else:
-        ydl_opts = {
-            "outtmpl": outtmpl,
-            "format": (
-                "bestvideo[ext=mp4][filesize<45M]+bestaudio[ext=m4a]/"
-                "best[ext=mp4][filesize<48M]/"
-                "best[filesize<48M]/"
-                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best"
-            ),
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-        }
-
-    if "instagram.com" in url.lower() and os.path.exists("cookies.txt"):
-        ydl_opts["cookiefile"] = "cookies.txt"
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        title = info.get("title") or "Media"
-
-        files = [
-            os.path.join(temp_dir, f)
-            for f in os.listdir(temp_dir)
-            if os.path.isfile(os.path.join(temp_dir, f))
-        ]
-        if not files:
-            raise FileNotFoundError("Download completed, but no output file was found.")
-
-        expected_ext = ".mp3" if mode == "audio" else ".mp4"
-        preferred = [f for f in files if f.lower().endswith(expected_ext)]
-        filepath = max(preferred or files, key=os.path.getsize)
-
-        return filepath, title
 
 
 @dp.message(CommandStart())
@@ -287,6 +276,71 @@ async def show_playlist(message: Message) -> None:
     )
 
 
+def build_history(user_id: int, lang: str) -> tuple[str, InlineKeyboardMarkup | None]:
+    items = storage.list_history(user_id)
+    if not items:
+        return TEXTS[lang]["history_empty"], None
+
+    icons = {"pending": "⏳", "done": "✅", "failed": "❌", "cancelled": "🚫"}
+    lines = [TEXTS[lang]["history_title"], ""]
+    again, rows = [], []
+    for number, (item_id, title, platform, label, status, created) in enumerate(items, 1):
+        lines.append(f"{number}. {icons[status]} {title[:60]}\n    {platform} · {label} · {created[:16]}")
+        if status == "pending":
+            ticket = tickets.get(item_id)
+            if ticket and download_queue.position(ticket):
+                rows.append([InlineKeyboardButton(
+                    text=f"{TEXTS[lang]['btn_cancel']} #{number}", callback_data=f"cancel:{item_id}"
+                )])
+        else:
+            again.append(InlineKeyboardButton(text=f"🔁 {number}", callback_data=f"h:again:{item_id}"))
+    rows += [again[i : i + 4] for i in range(0, len(again), 4)]
+    if again:
+        rows.append([InlineKeyboardButton(text=TEXTS[lang]["btn_clear"], callback_data="h:clear:0")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(F.text.in_({t["btn_history"] for t in TEXTS.values()}))
+async def show_history(message: Message) -> None:
+    waiting_for_admin.discard(message.from_user.id)
+    text, keyboard = build_history(message.from_user.id, get_lang(message.from_user))
+    await message.answer(text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data.startswith("h:"))
+async def handle_history_callback(callback: CallbackQuery) -> None:
+    _, action, item_id = callback.data.split(":")
+    user_id = callback.from_user.id
+    lang = get_lang(callback.from_user)
+    await callback.answer()
+
+    if action == "clear":
+        storage.clear_history(user_id)
+        text, keyboard = build_history(user_id, lang)
+        try:
+            await callback.message.edit_text(text, reply_markup=keyboard)
+        except Exception:
+            pass
+        return
+
+    item = storage.get_history(user_id, int(item_id))
+    if item:
+        url, title, platform, kind, label, fmt, bitrate = item
+        option = media.Option("again", kind, label, fmt, bitrate)
+        await run_download(callback, url, title, platform, option)
+
+
+@dp.callback_query(F.data.startswith("cancel:"))
+async def handle_cancel(callback: CallbackQuery) -> None:
+    lang = get_lang(callback.from_user)
+    item_id = int(callback.data.split(":")[1])
+    ticket = tickets.get(item_id)
+    if ticket and ticket.user_id == callback.from_user.id and download_queue.cancel(ticket):
+        await callback.answer(TEXTS[lang]["cancelled"])
+    else:
+        await callback.answer(TEXTS[lang]["cannot_cancel"])
+
+
 @dp.callback_query(F.data == "fav")
 async def add_favorite(callback: CallbackQuery) -> None:
     lang = get_lang(callback.from_user)
@@ -374,11 +428,35 @@ async def handle_link(message: Message) -> None:
         return
 
     url = match.group(0)
-    req_id = save_url(url)
-    await message.reply(
-        TEXTS[lang]["choose_format"],
-        reply_markup=build_format_keyboard(req_id, lang),
-    )
+    status = await message.reply(TEXTS[lang]["checking"])
+    try:
+        async with probe_semaphore:
+            preview = await asyncio.to_thread(media.probe_sync, url)
+    except yt_dlp.utils.DownloadError as e:
+        logging.warning("yt-dlp could not read %s: %s", url, e)
+        await safe_edit(status, TEXTS[lang][media.failure_reason(e)])
+        return
+    except Exception as e:
+        logging.exception("Unexpected error reading %s", url)
+        await safe_edit(status, TEXTS[lang]["error"].format(name=type(e).__name__))
+        return
+
+    req_id = save_request(Request(url, preview))
+    text = preview_text(preview, lang)
+    keyboard = build_format_keyboard(req_id, preview.options, lang)
+    if preview.thumbnail:
+        try:
+            await message.reply_photo(preview.thumbnail, caption=text[:1024], reply_markup=keyboard)
+        except Exception:
+            # Telegram cannot fetch every source's thumbnail.
+            logging.info("Thumbnail rejected for %s", url, exc_info=True)
+        else:
+            try:
+                await status.delete()
+            except Exception:
+                pass
+            return
+    await status.edit_text(text, reply_markup=keyboard)
 
 
 @dp.callback_query(F.data.startswith("dl:"))
@@ -392,79 +470,122 @@ async def handle_download_callback(callback: CallbackQuery) -> None:
     if len(parts) != 3:
         return
 
-    _, mode, req_id = parts
-    url = url_cache.get(req_id)
-    lang = get_lang(callback.from_user)
+    _, code, req_id = parts
+    request = request_cache.get(req_id)
+    option = request and next((o for o in request.preview.options if o.code == code), None)
 
-    if not url:
-        await safe_edit(callback.message, TEXTS[lang]["expired"])
+    if not option:
+        await callback.message.answer(TEXTS[get_lang(callback.from_user)]["expired"])
         return
 
-    status_msg = await callback.message.edit_text(
-        TEXTS[lang]["downloading_audio" if mode == "audio" else "downloading_video"]
+    await run_download(
+        callback, request.url, request.preview.title, request.preview.platform, option
     )
 
-    try:
-        async with download_semaphore:
-            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
-                file_path, title = await asyncio.to_thread(
-                    download_media_sync, url, mode, temp_dir
+
+async def wait_for_turn(ticket: Ticket, status_msg: Message, item_id: int, lang: str) -> None:
+    """Keep the queue position up to date. Raises CancelledError if cancelled."""
+    cancel = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=TEXTS[lang]["btn_cancel"], callback_data=f"cancel:{item_id}")
+    ]])
+    while not ticket.turn.done():
+        position = download_queue.position(ticket)
+        if position != ticket.position_shown:
+            ticket.position_shown = position
+            try:
+                await status_msg.edit_text(
+                    TEXTS[lang]["queued"].format(position=position), reply_markup=cancel
                 )
-                file_size = os.path.getsize(file_path)
+            except Exception:
+                pass
+        await asyncio.wait({ticket.turn}, timeout=3)
+    ticket.turn.result()
 
-                if file_size > MAX_TELEGRAM_SIZE:
-                    size_mb = file_size / (1024 * 1024)
-                    await safe_edit(
-                        status_msg,
-                        TEXTS[lang]["too_large"].format(size=size_mb),
-                    )
-                    return
 
-                await safe_edit(status_msg, TEXTS[lang]["uploading"])
+async def run_download(
+    callback: CallbackQuery, url: str, title: str, platform: str, option: media.Option
+) -> None:
+    lang = get_lang(callback.from_user)
+    user_id = callback.from_user.id
+    if download_queue.count(user_id) >= MAX_PENDING_PER_USER:
+        await callback.message.answer(TEXTS[lang]["queue_full"].format(limit=MAX_PENDING_PER_USER))
+        return
 
-                if mode == "audio":
-                    await callback.bot.send_chat_action(
-                        callback.message.chat.id, ChatAction.UPLOAD_VOICE
-                    )
-                    await callback.message.answer_audio(
-                        audio=FSInputFile(file_path),
-                        title=title[:64],
-                        caption=f"🎵 {title[:950]}\n\n@Lyuboy_yuklabot",
-                        request_timeout=UPLOAD_TIMEOUT,
-                        reply_markup=build_favorite_keyboard(lang),
-                    )
-                else:
-                    await callback.bot.send_chat_action(
-                        callback.message.chat.id, ChatAction.UPLOAD_VIDEO
-                    )
-                    await callback.message.answer_video(
-                        video=FSInputFile(file_path),
-                        caption=f"🎬 {title[:950]}\n\n@Lyuboy_yuklabot",
-                        supports_streaming=True,
-                        request_timeout=UPLOAD_TIMEOUT,
-                        reply_markup=build_favorite_keyboard(lang),
-                    )
+    ticket = download_queue.join(user_id)
+    status = "failed"
+    item_id = None
+    status_msg = None
+    try:
+        item_id = storage.add_history(
+            user_id, url, title[:200], platform, option.kind, option.label,
+            option.format, option.bitrate,
+        )
+        tickets[item_id] = ticket
+        downloading = TEXTS[lang][f"downloading_{option.kind}"]
+        queued = not ticket.turn.done()
+        status_msg = await callback.message.answer(f"{downloading}\n{title[:100]}")
+        if queued:
+            await wait_for_turn(ticket, status_msg, item_id, lang)
+            await safe_edit(status_msg, f"{downloading}\n{title[:100]}")
 
-        try:
-            await status_msg.delete()
-        except Exception:
-            pass
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+            file_path, title = await asyncio.to_thread(media.download_sync, url, option, temp_dir)
+            file_size = os.path.getsize(file_path)
 
+            if file_size > media.MAX_TELEGRAM_SIZE:
+                size_mb = file_size / (1024 * 1024)
+                await safe_edit(status_msg, TEXTS[lang]["too_large"].format(size=size_mb))
+                return
+
+            await safe_edit(status_msg, TEXTS[lang]["uploading"])
+
+            if option.kind == "audio":
+                await callback.bot.send_chat_action(
+                    callback.message.chat.id, ChatAction.UPLOAD_VOICE
+                )
+                await callback.message.answer_audio(
+                    audio=FSInputFile(file_path),
+                    title=title[:64],
+                    caption=f"🎵 {title[:950]}\n\n@Lyuboy_yuklabot",
+                    request_timeout=UPLOAD_TIMEOUT,
+                    reply_markup=build_favorite_keyboard(lang),
+                )
+            else:
+                await callback.bot.send_chat_action(
+                    callback.message.chat.id, ChatAction.UPLOAD_VIDEO
+                )
+                await callback.message.answer_video(
+                    video=FSInputFile(file_path),
+                    caption=f"🎬 {title[:950]}\n\n@Lyuboy_yuklabot",
+                    supports_streaming=True,
+                    request_timeout=UPLOAD_TIMEOUT,
+                    reply_markup=build_favorite_keyboard(lang),
+                )
+
+        status = "done"
+        # The new media message notifies the user that it is ready.
+        await safe_edit(status_msg, TEXTS[lang]["ready"])
+
+    except asyncio.CancelledError:
+        if not ticket.turn.cancelled():
+            raise  # the bot is shutting down
+        status = "cancelled"
+        await safe_edit(status_msg, TEXTS[lang]["cancelled"])
     except yt_dlp.utils.DownloadError as e:
         logging.warning("yt-dlp failed for %s: %s", url, e)
-        await safe_edit(
-            status_msg,
-            TEXTS[lang]["download_failed"],
-        )
+        await safe_edit(status_msg, TEXTS[lang][media.failure_reason(e)])
     except TelegramNetworkError as e:
         logging.warning("Telegram network error for %s: %s", url, e)
-        await safe_edit(
-            status_msg,
-            TEXTS[lang]["network_error"],
-        )
+        await safe_edit(status_msg, TEXTS[lang]["network_error"])
     except Exception as e:
         logging.exception("Unexpected error processing %s", url)
-        await safe_edit(status_msg, TEXTS[lang]["error"].format(name=type(e).__name__))
+        if status_msg:
+            await safe_edit(status_msg, TEXTS[lang]["error"].format(name=type(e).__name__))
+    finally:
+        download_queue.leave(ticket)
+        if item_id is not None:
+            tickets.pop(item_id, None)
+            storage.finish_history(item_id, status)
 
 
 async def main() -> None:
@@ -475,6 +596,7 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+    storage.fail_interrupted()
     session = AiohttpSession(timeout=UPLOAD_TIMEOUT)
     bot = Bot(token=TOKEN, session=session)
     await dp.start_polling(bot)
