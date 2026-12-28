@@ -1,11 +1,20 @@
 """Link preview, format choices and downloading with yt-dlp."""
 
 import os
+import time
 from dataclasses import dataclass
 
 import yt_dlp
 
+import safety
+
 MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
+# Stops a runaway source from filling the disk before the final size check.
+MAX_SOURCE_BYTES = 300 * 1024 * 1024
+MAX_DURATION = int(os.getenv("MAX_DURATION_SECONDS") or 3600)
+DOWNLOAD_TIMEOUT = int(os.getenv("DOWNLOAD_TIMEOUT_SECONDS") or 600)
+# Protocols fetched by yt-dlp itself, where the network check applies.
+PROTOCOLS = {"http", "https", "m3u8", "m3u8_native", "http_dash_segments"}
 QUALITIES = (1080, 720, 480, 360)
 # The "auto" video choice prefers something that fits in Telegram's limit.
 AUTO_FORMAT = (
@@ -26,6 +35,22 @@ class Option:
     size: int | None = None  # estimated bytes
 
 
+class Rejected(Exception):
+    """Media that breaks a limit; `key` names the text that explains it."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(key)
+        self.key = key
+
+
+@dataclass(frozen=True)
+class Download:
+    path: str
+    title: str
+    platform: str
+    duration: int | None
+
+
 @dataclass(frozen=True)
 class Preview:
     title: str
@@ -36,7 +61,15 @@ class Preview:
 
 
 def _base_options(url: str) -> dict:
-    opts = {"noplaylist": True, "playlist_items": "1", "quiet": True, "no_warnings": True}
+    opts = {
+        "noplaylist": True,
+        "playlist_items": "1",
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "socket_timeout": 30,
+        "hls_prefer_native": True,
+    }
     if "instagram.com" in url.lower() and os.path.exists("cookies.txt"):
         opts["cookiefile"] = "cookies.txt"
     return opts
@@ -112,14 +145,20 @@ def build_options(info: dict) -> list[Option]:
     return options
 
 
+def _check_duration(info: dict) -> None:
+    if info.get("is_live") or (info.get("duration") or 0) > MAX_DURATION:
+        raise Rejected("fail_too_long")
+
+
 def probe_sync(url: str) -> Preview:
-    with yt_dlp.YoutubeDL(_base_options(url)) as ydl:
+    with safety.public_network_only(), yt_dlp.YoutubeDL(_base_options(url)) as ydl:
         info = ydl.extract_info(url, download=False)
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
         if not entries:
             raise yt_dlp.utils.DownloadError("No media found")
         info = entries[0]
+    _check_duration(info)
     duration = info.get("duration")
     return Preview(
         title=info.get("title") or "Media",
@@ -131,9 +170,31 @@ def probe_sync(url: str) -> Preview:
 
 
 def download_sync(url: str, option: Option, temp_dir: str) -> tuple[str, str]:
+    result = fetch_sync(url, option, temp_dir)
+    return result.path, result.title
+
+
+def fetch_sync(url: str, option: Option, temp_dir: str) -> Download:
+    """The one downloader, used by private chat and inline mode."""
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+
+    def check(info: dict, *, incomplete: bool = False) -> None:
+        _check_duration(info)
+        protocols = str(info.get("protocol") or "https").split("+")
+        if not incomplete and not PROTOCOLS.issuperset(protocols):
+            raise Rejected("fail_unsupported")
+
+    def watch(progress: dict) -> None:
+        if time.monotonic() > deadline:
+            raise Rejected("fail_timeout")
+        if (progress.get("downloaded_bytes") or 0) > MAX_SOURCE_BYTES:
+            raise Rejected("fail_too_large")
+
     opts = _base_options(url) | {
         "outtmpl": os.path.join(temp_dir, "%(id)s.%(ext)s"),
         "format": option.format,
+        "match_filter": check,
+        "progress_hooks": [watch],
     }
     if option.kind == "video":
         opts["merge_output_format"] = "mp4"
@@ -146,7 +207,7 @@ def download_sync(url: str, option: Option, temp_dir: str) -> tuple[str, str]:
             }
         ]
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
+    with safety.public_network_only(), yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
     if "entries" in info:
         info = next((e for e in info["entries"] if e), info)
@@ -156,11 +217,19 @@ def download_sync(url: str, option: Option, temp_dir: str) -> tuple[str, str]:
         raise FileNotFoundError("Download completed, but no output file was found.")
     expected = ".mp4" if option.kind == "video" else ".mp3" if option.bitrate else ".m4a"
     preferred = [f for f in files if f.lower().endswith(expected)]
-    return max(preferred or files, key=os.path.getsize), info.get("title") or "Media"
+    duration = info.get("duration")
+    return Download(
+        path=max(preferred or files, key=os.path.getsize),
+        title=info.get("title") or "Media",
+        platform=info.get("extractor_key") or "Web",
+        duration=int(duration) if duration else None,
+    )
 
 
 def failure_reason(error: Exception) -> str:
     """Map a yt-dlp error to a text key."""
+    if isinstance(error, Rejected):
+        return error.key
     message = str(error).lower()
     for key, needles in (
         ("fail_format", ("requested format is not available",)),

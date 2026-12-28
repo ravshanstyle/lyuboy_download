@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatAction
-from aiogram.exceptions import TelegramNetworkError
-from aiogram.filters import CommandStart
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.filters import CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
@@ -25,8 +25,10 @@ from dotenv import load_dotenv
 import yt_dlp
 
 import media
+import safety
 import storage
 from download_queue import DownloadQueue, Ticket
+from inline import InlineMode, media_key
 from texts import LANGUAGES, TEXTS
 
 load_dotenv()
@@ -48,6 +50,10 @@ URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 dp = Dispatcher()
 download_queue = DownloadQueue(MAX_CONCURRENT_DOWNLOADS)
 probe_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+PROBE_TIMEOUT = 90
+# Per user, over ten minutes. Downloads are shared by private chat and inline mode.
+link_limiter = safety.RateLimiter(30, 600)
+download_limiter = safety.RateLimiter(20, 600)
 
 
 @dataclass
@@ -181,7 +187,7 @@ async def safe_edit(msg: Message, text: str) -> None:
 
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message) -> None:
+async def cmd_start(message: Message, command: CommandObject) -> None:
     global admin_chat_id
     waiting_for_admin.discard(message.from_user.id)
     lang = get_lang(message.from_user)
@@ -199,6 +205,11 @@ async def cmd_start(message: Message) -> None:
             "javob berish uchun xabarga Reply qiling.\n\n"
             f"Sizning ID raqamingiz: {message.from_user.id}"
         )
+
+    # The button above inline results opens the chat with the link attached.
+    if command.args and command.args.startswith("dl_"):
+        if url := storage.get_link(command.args.removeprefix("dl_")):
+            await open_link(message, url, lang)
 
 
 def is_admin_reply(message: Message) -> bool:
@@ -427,12 +438,43 @@ async def handle_link(message: Message) -> None:
         await message.answer(TEXTS[lang]["invalid_link"])
         return
 
-    url = match.group(0)
+    await process_link(message, match.group(0), lang)
+
+
+async def open_link(message: Message, url: str, lang: str) -> None:
+    """A link handed over from inline mode: send the saved video if there is one."""
+    key = media_key(url)
+    if item := storage.get_media(key):
+        send = message.answer_animation if item["kind"] == "animation" else message.answer_video
+        try:
+            await send(
+                item["file_id"],
+                caption=f"🎬 {item['title'][:950]}\n\n@Lyuboy_yuklabot",
+                reply_markup=build_favorite_keyboard(lang),
+            )
+            return
+        except TelegramBadRequest:
+            storage.delete_media(key)
+    await process_link(message, url, lang)
+
+
+async def process_link(message: Message, url: str, lang: str) -> None:
+    if not link_limiter.allow(message.chat.id):
+        await message.answer(TEXTS[lang]["rate_limited"])
+        return
+    try:
+        await asyncio.wait_for(asyncio.to_thread(safety.validate_url, url), 5)
+    except (safety.UnsafeURL, TimeoutError):
+        await message.answer(TEXTS[lang]["invalid_link"])
+        return
+
     status = await message.reply(TEXTS[lang]["checking"])
     try:
         async with probe_semaphore:
-            preview = await asyncio.to_thread(media.probe_sync, url)
-    except yt_dlp.utils.DownloadError as e:
+            preview = await asyncio.wait_for(
+                asyncio.to_thread(media.probe_sync, url), PROBE_TIMEOUT
+            )
+    except (yt_dlp.utils.DownloadError, media.Rejected) as e:
         logging.warning("yt-dlp could not read %s: %s", url, e)
         await safe_edit(status, TEXTS[lang][media.failure_reason(e)])
         return
@@ -510,6 +552,9 @@ async def run_download(
     if download_queue.count(user_id) >= MAX_PENDING_PER_USER:
         await callback.message.answer(TEXTS[lang]["queue_full"].format(limit=MAX_PENDING_PER_USER))
         return
+    if not download_limiter.allow(user_id):
+        await callback.message.answer(TEXTS[lang]["rate_limited"])
+        return
 
     ticket = download_queue.join(user_id)
     status = "failed"
@@ -571,7 +616,7 @@ async def run_download(
             raise  # the bot is shutting down
         status = "cancelled"
         await safe_edit(status_msg, TEXTS[lang]["cancelled"])
-    except yt_dlp.utils.DownloadError as e:
+    except (yt_dlp.utils.DownloadError, media.Rejected) as e:
         logging.warning("yt-dlp failed for %s: %s", url, e)
         await safe_edit(status_msg, TEXTS[lang][media.failure_reason(e)])
     except TelegramNetworkError as e:
@@ -588,6 +633,10 @@ async def run_download(
             storage.finish_history(item_id, status)
 
 
+inline_mode = InlineMode(download_queue, download_limiter, MAX_PENDING_PER_USER, get_lang)
+inline_mode.register(dp)
+
+
 async def main() -> None:
     if not TOKEN or TOKEN == "YOUR_NEW_TELEGRAM_BOT_TOKEN_HERE":
         raise RuntimeError("Please set a valid BOT_TOKEN in your .env file.")
@@ -597,8 +646,10 @@ async def main() -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
     storage.fail_interrupted()
+    storage.clean_cache()
     session = AiohttpSession(timeout=UPLOAD_TIMEOUT)
     bot = Bot(token=TOKEN, session=session)
+    await inline_mode.check_channel(bot)
     await dp.start_polling(bot)
 
 
