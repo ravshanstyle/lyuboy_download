@@ -28,7 +28,12 @@ from texts import LANGUAGES, TEXTS
 load_dotenv()
 
 TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "").strip().removeprefix("https://t.me/").lstrip("@")
+# The admin's username is never shown to users; messages are relayed by the bot.
+ADMIN_USERNAME = "ravshanstyle"
+# Optional. Without it the admin has to send /start again after every restart.
+ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
+# First line of every relayed message, so a reply still finds the user after a restart.
+RELAY_HEADER = re.compile(r"^📩 ID: (\d+)\n")
 MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
 MAX_CONCURRENT_DOWNLOADS = 3
 MAX_CACHED_URLS = 2000
@@ -41,6 +46,8 @@ download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 url_cache: OrderedDict[str, str] = OrderedDict()
 # Kept in memory: after a restart the Telegram app language is used again.
 user_languages: dict[int, str] = {}
+admin_chat_id: int | None = int(ADMIN_ID) if ADMIN_ID.isdigit() else None
+waiting_for_admin: set[int] = set()
 
 
 def get_lang(user) -> str:
@@ -155,6 +162,8 @@ def download_media_sync(url: str, mode: str, temp_dir: str) -> tuple[str, str]:
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message) -> None:
+    global admin_chat_id
+    waiting_for_admin.discard(message.from_user.id)
     lang = get_lang(message.from_user)
     await message.answer(
         TEXTS[lang]["start"],
@@ -162,31 +171,51 @@ async def cmd_start(message: Message) -> None:
         reply_markup=build_menu_keyboard(lang),
     )
 
+    if (message.from_user.username or "").lower() == ADMIN_USERNAME:
+        admin_chat_id = message.chat.id
+        await message.answer(
+            "✅ Siz admin sifatida ulandingiz. Foydalanuvchi xabarlari shu yerga keladi, "
+            "javob berish uchun xabarga Reply qiling.\n\n"
+            f"Sizning ID raqamingiz: {message.from_user.id}"
+        )
+
+
+def is_admin_reply(message: Message) -> bool:
+    original = message.reply_to_message
+    return bool(
+        message.chat.id == admin_chat_id
+        and original
+        and original.from_user
+        and original.from_user.id == message.bot.id
+        and RELAY_HEADER.match(original.text or original.caption or "")
+    )
+
+
+@dp.message(is_admin_reply)
+async def send_admin_reply(message: Message) -> None:
+    original = message.reply_to_message
+    user_id = int(RELAY_HEADER.match(original.text or original.caption).group(1))
+    lang = user_languages.get(user_id, "uz")
+    try:
+        await message.bot.send_message(user_id, TEXTS[lang]["admin_reply"])
+        await message.copy_to(user_id)
+    except Exception:
+        logging.warning("Could not deliver admin reply to %s", user_id, exc_info=True)
+        await message.answer("❌ Javob yuborilmadi. Foydalanuvchi botni bloklagan bo'lishi mumkin.")
+        return
+    await message.answer("✅ Javob yuborildi.")
+
 
 @dp.message(F.text.in_({t["btn_admin"] for t in TEXTS.values()}))
 async def contact_admin(message: Message) -> None:
     lang = get_lang(message.from_user)
-    if not ADMIN_USERNAME:
-        await message.answer(TEXTS[lang]["admin_missing"])
-        return
-
-    await message.answer(
-        TEXTS[lang]["admin"],
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(
-                        text=TEXTS[lang]["btn_write_admin"],
-                        url=f"https://t.me/{ADMIN_USERNAME}",
-                    )
-                ]
-            ]
-        ),
-    )
+    waiting_for_admin.add(message.from_user.id)
+    await message.answer(TEXTS[lang]["admin"])
 
 
 @dp.message(F.text.in_({t["btn_language"] for t in TEXTS.values()}))
 async def choose_language(message: Message) -> None:
+    waiting_for_admin.discard(message.from_user.id)
     lang = get_lang(message.from_user)
     await message.answer(
         TEXTS[lang]["choose_language"],
@@ -211,6 +240,33 @@ async def handle_language_callback(callback: CallbackQuery) -> None:
         TEXTS[lang]["language_set"],
         reply_markup=build_menu_keyboard(lang),
     )
+
+
+@dp.message(lambda message: message.from_user.id in waiting_for_admin)
+async def forward_to_admin(message: Message) -> None:
+    lang = get_lang(message.from_user)
+    if not (message.text or message.photo or message.video or message.document
+            or message.voice or message.audio):
+        await message.answer(TEXTS[lang]["admin"])
+        return
+
+    user = message.from_user
+    username = f" (@{user.username})" if user.username else ""
+    header = f"📩 ID: {user.id}\n{user.full_name}{username}\n\n"
+    try:
+        if admin_chat_id is None:
+            raise RuntimeError("Admin has not sent /start to the bot yet")
+        if message.text:
+            await message.bot.send_message(admin_chat_id, (header + message.text)[:4096])
+        else:
+            await message.copy_to(admin_chat_id, caption=(header + (message.caption or ""))[:1024])
+    except Exception:
+        logging.warning("Could not relay a message to the admin", exc_info=True)
+        await message.answer(TEXTS[lang]["admin_failed"])
+        return
+
+    waiting_for_admin.discard(user.id)
+    await message.answer(TEXTS[lang]["admin_sent"])
 
 
 @dp.message(F.text)
