@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import time
 
 # Railway sets RAILWAY_VOLUME_MOUNT_PATH when a volume is attached. Without one
 # the database is lost on every redeploy.
@@ -33,6 +34,19 @@ db.executescript(
         status TEXT NOT NULL DEFAULT 'pending',
         created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
+    CREATE TABLE IF NOT EXISTS media_cache (
+        media_key TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        platform TEXT NOT NULL,
+        title TEXT NOT NULL,
+        duration INTEGER,
+        size INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        created REAL NOT NULL,
+        used REAL NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS links (token TEXT PRIMARY KEY, url TEXT NOT NULL, used REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS languages (user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     """
@@ -138,3 +152,60 @@ def clear_history(user_id: int) -> None:
     """Pending requests stay, so they can still be followed."""
     with db:
         db.execute("DELETE FROM history WHERE user_id = ? AND status != 'pending'", (user_id,))
+
+
+# Inline mode's cache of uploaded videos.
+CACHE_TTL = 30 * 24 * 3600  # since last use
+CACHE_MAX_ENTRIES = 5000
+MEDIA_FIELDS = ("url", "platform", "title", "duration", "size", "kind", "file_id")
+
+
+def get_media(key: str) -> dict | None:
+    row = db.execute(
+        f"SELECT {', '.join(MEDIA_FIELDS)} FROM media_cache WHERE media_key = ? AND used > ?",
+        (key, time.time() - CACHE_TTL),
+    ).fetchone()
+    if not row:
+        return None
+    with db:
+        db.execute("UPDATE media_cache SET used = ? WHERE media_key = ?", (time.time(), key))
+    return dict(zip(MEDIA_FIELDS, row))
+
+
+def save_media(key: str, item: dict) -> None:
+    now = time.time()
+    with db:
+        db.execute(
+            f"INSERT OR REPLACE INTO media_cache (media_key, {', '.join(MEDIA_FIELDS)}, created, used) "
+            f"VALUES ({', '.join('?' * (len(MEDIA_FIELDS) + 3))})",
+            (key, *(item[f] for f in MEDIA_FIELDS), now, now),
+        )
+    clean_cache()
+
+
+def delete_media(key: str) -> None:
+    with db:
+        db.execute("DELETE FROM media_cache WHERE media_key = ?", (key,))
+
+
+def clean_cache() -> None:
+    """Drop entries unused for a month, and the oldest beyond the size cap."""
+    with db:
+        for table in ("media_cache", "links"):
+            db.execute(f"DELETE FROM {table} WHERE used <= ?", (time.time() - CACHE_TTL,))
+            db.execute(
+                f"DELETE FROM {table} WHERE rowid NOT IN "
+                f"(SELECT rowid FROM {table} ORDER BY used DESC LIMIT ?)",
+                (CACHE_MAX_ENTRIES,),
+            )
+
+
+def save_link(token: str, url: str) -> None:
+    """Remember a link behind a short token, for the button that opens the bot."""
+    with db:
+        db.execute("INSERT OR REPLACE INTO links VALUES (?, ?, ?)", (token, url, time.time()))
+
+
+def get_link(token: str) -> str | None:
+    row = db.execute("SELECT url FROM links WHERE token = ?", (token,)).fetchone()
+    return row[0] if row else None
