@@ -1,5 +1,5 @@
 aiogram>=3.13.0
-yt-dlp[default]>=2025.12.0
+yt-dlp[default]>=2026.12.12
 # Must match BGUTIL_VERSION in the Dockerfile.
 bgutil-ytdlp-pot-provider==2.0.2
 python-dotenv>=1.0.1
