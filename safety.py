@@ -6,6 +6,8 @@ redirects and addresses found inside a page.
 """
 
 import ipaddress
+import logging
+import re
 import socket
 import threading
 import time
@@ -15,6 +17,9 @@ from urllib.parse import urlsplit
 
 BLOCKED_SUFFIXES = ("localhost", ".local", ".internal", ".lan", ".home.arpa")
 MAX_URL_LENGTH = 2048
+
+# A bot token in a Telegram API address, and PO Tokens in media addresses.
+TOKEN_PATTERNS = re.compile(r"(/bot(?=\d+:)|[?&/](?:pot|po_token)[=/])[^\s/&\"']+")
 
 _guard = threading.local()
 _real_getaddrinfo = socket.getaddrinfo
@@ -75,6 +80,28 @@ def validate_url(url: str) -> None:
         raise UnsafeURL("unknown host") from error
     if not all(is_public_address(r[4][0]) for r in results):
         raise UnsafeURL("private address")
+
+
+class RedactingFormatter(logging.Formatter):
+    """Removes secrets from every finished log line, tracebacks included."""
+
+    def __init__(self, inner: logging.Formatter, secrets) -> None:
+        super().__init__()
+        self.inner = inner
+        self.secrets = secrets
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = self.inner.format(record)
+        for secret in self.secrets():
+            text = text.replace(secret, "[redacted]")
+        return TOKEN_PATTERNS.sub(r"\1[redacted]", text)
+
+
+def redact_logs(secrets) -> None:
+    """`secrets` is called for each line and returns the strings to hide."""
+    for handler in logging.getLogger().handlers:
+        inner = handler.formatter or logging.Formatter()
+        handler.setFormatter(RedactingFormatter(inner, secrets))
 
 
 class RateLimiter:
