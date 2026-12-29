@@ -145,6 +145,7 @@ class InlineMode:
         if not url:
             await self._reply(query, [], texts["inline_send_link"], "inline")
             return
+        url = media.clean_url(url)
         try:
             await asyncio.wait_for(asyncio.to_thread(safety.validate_url, url), 5)
         except (safety.UnsafeURL, TimeoutError):

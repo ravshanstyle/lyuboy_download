@@ -290,6 +290,17 @@ class BotTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Exception):
             media.probe_sync(f"{BASE}/clip.mp4")
 
+    async def test_instagram_cookies_come_from_the_variable(self):
+        line = ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tabc"
+        url = "https://www.instagram.com/reel/a/"
+        with mock.patch.dict(os.environ, {"INSTAGRAM_COOKIES": line}):
+            with media.yt_dlp.YoutubeDL(media._base_options(url)) as ydl:
+                self.assertEqual([c.name for c in ydl.cookiejar], ["sessionid"])
+            self.assertNotIn("cookiefile", media._base_options("https://youtu.be/a"))
+
+    def test_long_dash_is_restored(self):
+        self.assertEqual(media.clean_url("https://x.test/a\u2014b"), "https://x.test/a--b")
+
     async def test_duration_limit(self):
         self.patch(media, "MAX_DURATION", 1)
         with self.assertRaises(media.Rejected):

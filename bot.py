@@ -438,7 +438,7 @@ async def handle_link(message: Message) -> None:
         await message.answer(TEXTS[lang]["invalid_link"])
         return
 
-    await process_link(message, match.group(0), lang)
+    await process_link(message, media.clean_url(match.group(0)), lang)
 
 
 async def open_link(message: Message, url: str, lang: str) -> None:
