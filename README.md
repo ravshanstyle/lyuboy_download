@@ -38,6 +38,15 @@ shortly, or tap the button above the results to get it in the bot's chat.
 | `INLINE_STORAGE_CHANNEL_ID` | for inline downloads | |
 | `MAX_DURATION_SECONDS` | no | 3600 |
 | `DOWNLOAD_TIMEOUT_SECONDS` | no | 600 |
+| `INSTAGRAM_COOKIES` | no | |
+
+### Instagram login
+
+Instagram hides many videos from visitors who are not logged in. To allow them,
+log in to a **spare** account in your browser, export its cookies for
+instagram.com in Netscape `cookies.txt` format, and paste the whole text into
+the `INSTAGRAM_COOKIES` variable in Railway. These cookies give access to that
+account: never commit them or share them. Export again when they expire.
 
 No `DATABASE_URL`: everything is in SQLite on the volume.
 

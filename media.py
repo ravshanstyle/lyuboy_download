@@ -1,5 +1,6 @@
 """Link preview, format choices and downloading with yt-dlp."""
 
+import io
 import os
 import time
 from dataclasses import dataclass
@@ -70,8 +71,12 @@ def _base_options(url: str) -> dict:
         "socket_timeout": 30,
         "hls_prefer_native": True,
     }
-    if "instagram.com" in url.lower() and os.path.exists("cookies.txt"):
-        opts["cookiefile"] = "cookies.txt"
+    if "instagram.com" in url.lower():
+        # The text of a Netscape cookies.txt, for posts Instagram hides from visitors.
+        if cookies := os.getenv("INSTAGRAM_COOKIES", "").strip():
+            opts["cookiefile"] = io.StringIO(f"# Netscape HTTP Cookie File\n{cookies}\n")
+        elif os.path.exists("cookies.txt"):
+            opts["cookiefile"] = "cookies.txt"
     return opts
 
 
@@ -148,6 +153,11 @@ def build_options(info: dict) -> list[Option]:
 def _check_duration(info: dict) -> None:
     if info.get("is_live") or (info.get("duration") or 0) > MAX_DURATION:
         raise Rejected("fail_too_long")
+
+
+def clean_url(url: str) -> str:
+    """Undo phone keyboards turning "--" inside a link into a long dash."""
+    return url.replace("\u2014", "--")
 
 
 def probe_sync(url: str) -> Preview:
