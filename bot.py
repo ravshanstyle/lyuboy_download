@@ -27,6 +27,7 @@ import yt_dlp
 import media
 import safety
 import storage
+import youtube
 from download_queue import DownloadQueue, Ticket
 from inline import InlineMode, media_key
 from texts import LANGUAGES, TEXTS
@@ -645,6 +646,10 @@ async def main() -> None:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
+    instagram = os.getenv("INSTAGRAM_COOKIES", "").splitlines()
+    hidden = [TOKEN, *(line.split("\t")[-1] for line in instagram)]
+    safety.redact_logs(lambda: [s for s in hidden if len(s) >= 8] + youtube.secrets())
+    youtube.log_status()
     storage.fail_interrupted()
     storage.clean_cache()
     session = AiohttpSession(timeout=UPLOAD_TIMEOUT)

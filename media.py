@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import yt_dlp
 
 import safety
+import youtube
 
 MAX_TELEGRAM_SIZE = 50 * 1024 * 1024
 # Stops a runaway source from filling the disk before the final size check.
@@ -161,8 +162,11 @@ def clean_url(url: str) -> str:
 
 
 def probe_sync(url: str) -> Preview:
-    with safety.public_network_only(), yt_dlp.YoutubeDL(_base_options(url)) as ydl:
-        info = ydl.extract_info(url, download=False)
+    def extract(extra: dict) -> dict:
+        with safety.public_network_only(), yt_dlp.YoutubeDL(_base_options(url) | extra) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    info = youtube.run(url, extract)
     if "entries" in info:
         entries = [e for e in info["entries"] if e]
         if not entries:
@@ -186,7 +190,7 @@ def download_sync(url: str, option: Option, temp_dir: str) -> tuple[str, str]:
 
 def fetch_sync(url: str, option: Option, temp_dir: str) -> Download:
     """The one downloader, used by private chat and inline mode."""
-    deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+    deadline = 0.0  # set when the first attempt starts, not while queueing
 
     def check(info: dict, *, incomplete: bool = False) -> None:
         _check_duration(info)
@@ -217,8 +221,13 @@ def fetch_sync(url: str, option: Option, temp_dir: str) -> Download:
             }
         ]
 
-    with safety.public_network_only(), yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    def extract(extra: dict) -> dict:
+        nonlocal deadline
+        deadline = deadline or time.monotonic() + DOWNLOAD_TIMEOUT
+        with safety.public_network_only(), yt_dlp.YoutubeDL(opts | extra) as ydl:
+            return ydl.extract_info(url, download=True)
+
+    info = youtube.run(url, extract)
     if "entries" in info:
         info = next((e for e in info["entries"] if e), info)
 
@@ -240,6 +249,8 @@ def failure_reason(error: Exception) -> str:
     """Map a yt-dlp error to a text key."""
     if isinstance(error, Rejected):
         return error.key
+    if isinstance(error, youtube.Blocked):
+        return "fail_blocked"
     message = str(error).lower()
     for key, needles in (
         ("fail_format", ("requested format is not available",)),

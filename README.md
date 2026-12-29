@@ -57,6 +57,74 @@ No `DATABASE_URL`: everything is in SQLite on the volume.
 - Saved videos are forgotten after 30 days without use (at most 5000).
 - Run one replica: SQLite and the duplicate-download lock are local.
 
+## YouTube
+
+YouTube often answers servers with "Sign in to confirm you're not a bot". The bot
+has two tools against it, both used for YouTube links only:
+
+- a **PO Token provider** (`bgutil-ytdlp-pot-provider`), built into the image;
+- optional **login cookies** of a dedicated account.
+
+Neither is guaranteed to work. If YouTube blocks the server's IP address,
+cookies do not lift the block.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `YOUTUBE_COOKIES_B64` | | cookies.txt, base64 encoded |
+| `YOUTUBE_COOKIES_FILE` | | path to a cookies.txt on a volume, used when the above is empty |
+| `YOUTUBE_AUTH_ENABLED` | true | `false` ignores the cookies |
+| `YOUTUBE_POT_ENABLED` | true | `false` turns the token provider off |
+| `YOUTUBE_POT_SERVER_HOME` | /opt/bgutil/server | where the provider is installed |
+| `YOUTUBE_PLAYER_CLIENTS` | default,mweb | yt-dlp player clients, used with the provider |
+| `YOUTUBE_MAX_CONCURRENT` | 2 | YouTube requests at once |
+| `YOUTUBE_BLOCK_COOLDOWN_SECONDS` | 900 | pause after YouTube blocks the server |
+
+### Exporting the dedicated account's cookies
+
+Use a Google account made only for the bot, never a personal one. Google may
+restrict or ban it. The bot never needs its password or codes.
+
+1. Open a private (incognito) window and sign in to YouTube with that account.
+2. In the same tab, open `https://www.youtube.com/robots.txt`. Keep it the only
+   private tab.
+3. With a cookie export extension
+   ([see yt-dlp's list](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp)),
+   export the `youtube.com` cookies in Netscape format as `cookies.txt`.
+4. Close the private window and do not open that session again, or YouTube
+   replaces the cookies and the exported ones stop working.
+5. Encode the file:
+   - Linux: `base64 -w0 cookies.txt`
+   - macOS: `base64 -i cookies.txt`
+   - Windows PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("cookies.txt"))`
+6. In Railway, open the service's **Variables**, add `YOUTUBE_COOKIES_B64` with
+   that text, seal it, and deploy. Delete `cookies.txt` from your computer.
+
+Never paste cookies into a chat or commit them: they give access to the account.
+The bot keeps them in memory, writes no copy to disk and removes them from its
+logs. Cookies YouTube refreshes are kept until the next restart only.
+
+### PO Token provider
+
+Nothing to set up and no second service: the `Dockerfile` installs the provider
+and yt-dlp runs it with Deno when a token is needed. Its version there
+(`BGUTIL_VERSION`) must match the one in `requirements.txt`.
+
+### Reading the logs
+
+- At start: `YouTube login: on` or `off (reason)`, and
+  `YouTube PO Token provider: ready`, `off` or `unavailable`.
+- `[pot:...] Generating a ... PO Token`: the provider was used.
+- `YouTube failed: reason=... login=... provider=...`, where the reason is
+  `blocked`, `login-required`, `forbidden`, `network`, `javascript-runtime` or
+  `other`. Only `forbidden` and `network` are retried (3 attempts).
+- `rejected the cookies`: export them again.
+
+### Turning it off
+
+Set `YOUTUBE_AUTH_ENABLED=false` and `YOUTUBE_POT_ENABLED=false`. To remove the
+change completely, revert its pull request or roll back to the previous
+deployment in Railway.
+
 ## Tests
 
 `python -m unittest discover -s tests` (needs ffmpeg; no token).

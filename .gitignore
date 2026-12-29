@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 cookies.txt
 data/
+*cookies*.txt
+*.b64
