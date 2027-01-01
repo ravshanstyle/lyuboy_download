@@ -78,6 +78,13 @@ def _base_options(url: str) -> dict:
             opts["cookiefile"] = io.StringIO(f"# Netscape HTTP Cookie File\n{cookies}\n")
         elif os.path.exists("cookies.txt"):
             opts["cookiefile"] = "cookies.txt"
+    elif "tiktok.com" in url.lower():
+        try:
+            import curl_cffi  # noqa: F401
+            from yt_dlp.networking.impersonate import ImpersonateTarget
+            opts["impersonate"] = ImpersonateTarget("chrome")
+        except ImportError:
+            pass
     return opts
 
 
