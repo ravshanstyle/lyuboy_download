@@ -152,7 +152,11 @@ def build_options(info: dict) -> list[Option]:
 
 
 def _check_duration(info: dict) -> None:
-    if info.get("is_live") or (info.get("duration") or 0) > MAX_DURATION:
+    if (
+        info.get("is_live")
+        or info.get("live_status") in ("is_live", "is_upcoming")
+        or (info.get("duration") or 0) > MAX_DURATION
+    ):
         raise Rejected("fail_too_long")
 
 
@@ -231,7 +235,10 @@ def fetch_sync(url: str, option: Option, temp_dir: str) -> Download:
     if "entries" in info:
         info = next((e for e in info["entries"] if e), info)
 
-    files = [e.path for e in os.scandir(temp_dir) if e.is_file()]
+    files = [
+        e.path for e in os.scandir(temp_dir)
+        if e.is_file() and not e.name.lower().endswith((".part", ".ytdl", ".temp"))
+    ]
     if not files:
         raise FileNotFoundError("Download completed, but no output file was found.")
     expected = ".mp4" if option.kind == "video" else ".mp3" if option.bitrate else ".m4a"

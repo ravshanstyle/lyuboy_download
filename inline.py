@@ -180,8 +180,13 @@ class InlineMode:
         """One download per video, shared by everyone who asks for it meanwhile."""
         if job := self.jobs.get(key):
             return job
+        now = time.monotonic()
+        if len(self.failures) > 200:
+            expired = [k for k, (t, _) in self.failures.items() if now - t >= FAILURE_MEMORY_SECONDS]
+            for k in expired:
+                del self.failures[k]
         failed_at, reason = self.failures.get(key, (0.0, ""))
-        if time.monotonic() - failed_at < FAILURE_MEMORY_SECONDS:
+        if now - failed_at < FAILURE_MEMORY_SECONDS:
             raise Unavailable(reason)
         if self.channel_id is None:
             raise Unavailable("inline_unavailable")

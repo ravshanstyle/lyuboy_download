@@ -10,6 +10,8 @@ DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH") or "data"
 os.makedirs(DATA_DIR, exist_ok=True)
 
 db = sqlite3.connect(os.path.join(DATA_DIR, "bot.db"))
+db.execute("PRAGMA journal_mode=WAL;")
+db.execute("PRAGMA busy_timeout=5000;")
 db.executescript(
     """
     CREATE TABLE IF NOT EXISTS playlist (

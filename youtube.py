@@ -160,7 +160,8 @@ def state() -> _State:
 def reset() -> None:
     """Forget everything, so the variables are read again."""
     global _state
-    _state = None
+    with _state_lock:
+        _state = None
 
 
 def log_status() -> None:

@@ -321,10 +321,16 @@ async def show_history(message: Message) -> None:
 
 @dp.callback_query(F.data.startswith("h:"))
 async def handle_history_callback(callback: CallbackQuery) -> None:
-    _, action, item_id = callback.data.split(":")
+    try:
+        await callback.answer()
+    except Exception:
+        pass
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        return
+    _, action, item_id = parts
     user_id = callback.from_user.id
     lang = get_lang(callback.from_user)
-    await callback.answer()
 
     if action == "clear":
         storage.clear_history(user_id)
