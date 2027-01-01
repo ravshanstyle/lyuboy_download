@@ -1,8 +1,11 @@
 """Link preview, format choices and downloading with yt-dlp."""
 
 import io
+import json
 import os
 import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 
 import yt_dlp
@@ -257,6 +260,24 @@ def fetch_sync(url: str, option: Option, temp_dir: str) -> Download:
         platform=info.get("extractor_key") or "Web",
         duration=int(duration) if duration else None,
     )
+
+
+def tiktok_photos_sync(url: str) -> tuple[str, list[str]] | None:
+    """Fallback for TikTok /photo/ slideshows that yt-dlp does not support."""
+    if "tiktok.com" not in url.lower():
+        return None
+    api_url = f"https://www.tikwm.com/api/?{urllib.parse.urlencode({'url': url})}"
+    req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
+    with safety.public_network_only(), urllib.request.urlopen(req, timeout=15) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    if payload.get("code") != 0:
+        return None
+    data = payload.get("data") or {}
+    images = [u for u in (data.get("images") or []) if isinstance(u, str) and u.startswith("https://")]
+    if not images:
+        return None
+    title = (data.get("title") or "TikTok").strip()
+    return title, images
 
 
 def failure_reason(error: Exception) -> str:

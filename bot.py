@@ -17,6 +17,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -482,6 +483,42 @@ async def process_link(message: Message, url: str, lang: str) -> None:
                 asyncio.to_thread(media.probe_sync, url), PROBE_TIMEOUT
             )
     except (yt_dlp.utils.DownloadError, media.Rejected) as e:
+        if (
+            isinstance(e, yt_dlp.utils.DownloadError)
+            and "tiktok.com" in url.lower()
+            and "unsupported url" in str(e).lower()
+        ):
+            try:
+                photos = await asyncio.wait_for(
+                    asyncio.to_thread(media.tiktok_photos_sync, url), 20
+                )
+            except Exception as photo_err:
+                logging.warning("TikTok photo fallback failed for %s: %s", url, photo_err)
+                photos = None
+            if photos:
+                title, images = photos
+                caption = f"🖼 {title[:950]}\n\n@Lyuboy_yuklabot"
+                try:
+                    if len(images) == 1:
+                        await message.answer_photo(images[0], caption=caption)
+                    else:
+                        for i in range(0, len(images), 10):
+                            chunk = images[i : i + 10]
+                            group = [
+                                InputMediaPhoto(
+                                    media=img,
+                                    caption=caption if (i == 0 and idx == 0) else None,
+                                )
+                                for idx, img in enumerate(chunk)
+                            ]
+                            await message.answer_media_group(group)
+                    try:
+                        await status.delete()
+                    except Exception:
+                        pass
+                    return
+                except Exception as send_err:
+                    logging.warning("Failed to send TikTok photos for %s: %s", url, send_err)
         logging.warning("yt-dlp could not read %s: %s", url, e)
         await safe_edit(status, TEXTS[lang][media.failure_reason(e)])
         return
