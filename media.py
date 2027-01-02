@@ -179,7 +179,25 @@ def clean_url(url: str) -> str:
     return url.replace("\u2014", "--")
 
 
+def resolve_instagram_share(url: str) -> str:
+    """Follow Instagram /share/... redirect links to the canonical /p/ or /reel/ URL."""
+    if "instagram.com/share/" not in url.lower():
+        return url
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="HEAD")
+    try:
+        with safety.public_network_only(), urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.geturl() or url
+    except Exception:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with safety.public_network_only(), urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.geturl() or url
+        except Exception:
+            return url
+
+
 def probe_sync(url: str) -> Preview:
+    url = resolve_instagram_share(url)
     def extract(extra: dict) -> dict:
         with safety.public_network_only(), yt_dlp.YoutubeDL(_base_options(url) | extra) as ydl:
             return ydl.extract_info(url, download=False)
@@ -286,6 +304,7 @@ def tiktok_photos_sync(url: str) -> tuple[str, list[str]] | None:
 
 def instagram_photos_sync(url: str) -> tuple[str, list[str]] | None:
     """Fallback for Instagram photo/carousel posts with no video."""
+    url = resolve_instagram_share(url)
     match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
     if not match:
         return None
