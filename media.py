@@ -1,8 +1,10 @@
 """Link preview, format choices and downloading with yt-dlp."""
 
+import html
 import io
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -278,6 +280,35 @@ def tiktok_photos_sync(url: str) -> tuple[str, list[str]] | None:
         return None
     title = (data.get("title") or "TikTok").strip()
     return title, images
+
+
+def instagram_photos_sync(url: str) -> tuple[str, list[str]] | None:
+    """Fallback for Instagram photo/carousel posts with no video."""
+    match = re.search(r"instagram\.com/(?:p|reel|tv)/([A-Za-z0-9_-]+)", url)
+    if not match:
+        return None
+    shortcode = match.group(1)
+    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+    req = urllib.request.Request(embed_url, headers={"User-Agent": "Mozilla/5.0"})
+    with safety.public_network_only(), urllib.request.urlopen(req, timeout=15) as resp:
+        page = resp.read().decode("utf-8", errors="ignore")
+
+    images: list[str] = []
+    seen: set[str] = set()
+    for raw in re.findall(r'"display_url"\s*:\s*"([^"]+)"', page):
+        img = raw.encode("utf-8").decode("unicode_escape").replace("\\/", "/")
+        if img.startswith("https://") and img not in seen:
+            seen.add(img)
+            images.append(img)
+    if not images:
+        for raw in re.findall(r'class="EmbeddedMediaImage"[^>]*src="([^"]+)"', page):
+            img = html.unescape(raw)
+            if img.startswith("https://") and img not in seen:
+                seen.add(img)
+                images.append(img)
+    if not images:
+        return None
+    return "Instagram", images
 
 
 def failure_reason(error: Exception) -> str:
