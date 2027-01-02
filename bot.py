@@ -71,27 +71,33 @@ PLAYLIST_PAGE_SIZE = 8
 _saved_admin = ADMIN_ID or storage.get_setting("admin_chat_id") or ""
 admin_chat_id: int | None = int(_saved_admin) if _saved_admin.isdigit() else None
 waiting_for_admin: set[int] = set()
+waiting_for_broadcast: set[int] = set()
+ADMIN_BROADCAST_BTN = "📢 E'lon tarqatish"
 
 
 def get_lang(user) -> str:
+    storage.track_user(user.id)
     if saved := storage.get_language(user.id):
         return saved
     code = (user.language_code or "").split("-")[0]
     return code if code in LANGUAGES else "uz"
 
 
-def build_menu_keyboard(lang: str) -> ReplyKeyboardMarkup:
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(text=TEXTS[lang]["btn_playlist"]),
-                KeyboardButton(text=TEXTS[lang]["btn_history"]),
-            ],
-            [
-                KeyboardButton(text=TEXTS[lang]["btn_admin"]),
-                KeyboardButton(text=TEXTS[lang]["btn_language"]),
-            ]
+def build_menu_keyboard(lang: str, user_id: int | None = None) -> ReplyKeyboardMarkup:
+    rows = [
+        [
+            KeyboardButton(text=TEXTS[lang]["btn_playlist"]),
+            KeyboardButton(text=TEXTS[lang]["btn_history"]),
         ],
+        [
+            KeyboardButton(text=TEXTS[lang]["btn_admin"]),
+            KeyboardButton(text=TEXTS[lang]["btn_language"]),
+        ],
+    ]
+    if user_id is not None and admin_chat_id is not None and user_id == admin_chat_id:
+        rows.append([KeyboardButton(text=ADMIN_BROADCAST_BTN)])
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
         resize_keyboard=True,
         is_persistent=True,
     )
@@ -192,16 +198,18 @@ async def safe_edit(msg: Message, text: str) -> None:
 async def cmd_start(message: Message, command: CommandObject) -> None:
     global admin_chat_id
     waiting_for_admin.discard(message.from_user.id)
+    waiting_for_broadcast.discard(message.from_user.id)
     lang = get_lang(message.from_user)
-    await message.answer(
-        TEXTS[lang]["start"],
-        parse_mode="Markdown",
-        reply_markup=build_menu_keyboard(lang),
-    )
-
     if (message.from_user.username or "").lower() == ADMIN_USERNAME:
         admin_chat_id = message.chat.id
         storage.set_setting("admin_chat_id", str(admin_chat_id))
+    await message.answer(
+        TEXTS[lang]["start"],
+        parse_mode="Markdown",
+        reply_markup=build_menu_keyboard(lang, message.chat.id),
+    )
+
+    if (message.from_user.username or "").lower() == ADMIN_USERNAME:
         await message.answer(
             "✅ Siz admin sifatida ulandingiz. Foydalanuvchi xabarlari shu yerga keladi, "
             "javob berish uchun xabarga Reply qiling.\n\n"
@@ -240,6 +248,48 @@ async def send_admin_reply(message: Message) -> None:
     await message.answer("✅ Javob yuborildi.")
 
 
+@dp.message(F.text == ADMIN_BROADCAST_BTN)
+async def start_broadcast(message: Message) -> None:
+    if admin_chat_id is None or message.chat.id != admin_chat_id:
+        return
+    waiting_for_admin.discard(message.from_user.id)
+    waiting_for_broadcast.add(message.from_user.id)
+    count = len(storage.all_user_ids())
+    await message.answer(
+        f"📢 E'lon xabarini yuboring (matn, rasm, video...).\n"
+        f"Jami foydalanuvchilar: {count}\n\n"
+        f"Bekor qilish uchun /cancel yuboring."
+    )
+
+
+@dp.message(lambda message: message.from_user.id in waiting_for_broadcast)
+async def send_broadcast(message: Message) -> None:
+    if admin_chat_id is None or message.chat.id != admin_chat_id:
+        waiting_for_broadcast.discard(message.from_user.id)
+        return
+    waiting_for_broadcast.discard(message.from_user.id)
+    if message.text and message.text.strip().lower() == "/cancel":
+        await message.answer("🚫 E'lon tarqatish bekor qilindi.")
+        return
+    user_ids = storage.all_user_ids()
+    status_msg = await message.answer(f"📤 Yuborilmoqda... (0/{len(user_ids)})")
+    sent = 0
+    failed = 0
+    for uid in user_ids:
+        try:
+            await message.copy_to(uid)
+            sent += 1
+        except Exception:
+            failed += 1
+        await asyncio.sleep(0.05)
+    await safe_edit(
+        status_msg,
+        f"✅ E'lon yakunlandi!\n"
+        f"Yuborildi: {sent}\n"
+        f"Yuborilmadi (bloklagan/xato): {failed}",
+    )
+
+
 @dp.message(F.text.in_({t["btn_admin"] for t in TEXTS.values()}))
 async def contact_admin(message: Message) -> None:
     lang = get_lang(message.from_user)
@@ -272,7 +322,7 @@ async def handle_language_callback(callback: CallbackQuery) -> None:
     # A new message is needed to replace the menu buttons at the bottom.
     await callback.message.answer(
         TEXTS[lang]["language_set"],
-        reply_markup=build_menu_keyboard(lang),
+        reply_markup=build_menu_keyboard(lang, callback.message.chat.id),
     )
 
 

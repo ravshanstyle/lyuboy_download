@@ -51,8 +51,28 @@ db.executescript(
     CREATE TABLE IF NOT EXISTS links (token TEXT PRIMARY KEY, url TEXT NOT NULL, used REAL NOT NULL);
     CREATE TABLE IF NOT EXISTS languages (user_id INTEGER PRIMARY KEY, lang TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    INSERT OR IGNORE INTO users (user_id) SELECT user_id FROM languages;
+    INSERT OR IGNORE INTO users (user_id) SELECT DISTINCT user_id FROM history;
+    INSERT OR IGNORE INTO users (user_id) SELECT DISTINCT user_id FROM playlist;
     """
 )
+
+
+def track_user(user_id: int) -> None:
+    with db:
+        db.execute(
+            "INSERT INTO users (user_id, last_seen) VALUES (?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(user_id) DO UPDATE SET last_seen = CURRENT_TIMESTAMP",
+            (user_id,),
+        )
+
+
+def all_user_ids() -> list[int]:
+    return [row[0] for row in db.execute("SELECT user_id FROM users").fetchall()]
 
 
 def add_item(user_id: int, kind: str, file_id: str, file_unique_id: str, title: str) -> bool:
