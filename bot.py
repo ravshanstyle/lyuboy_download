@@ -539,7 +539,9 @@ async def process_link(message: Message, url: str, lang: str) -> None:
             fallback = None
             if "tiktok.com" in url.lower() and "unsupported url" in err_lower:
                 fallback = media.tiktok_photos_sync
-            elif "instagram.com" in url.lower() and "no video in this post" in err_lower:
+            elif "instagram.com" in url.lower() and (
+                "no video in this post" in err_lower or "no video formats found" in err_lower
+            ):
                 fallback = media.instagram_photos_sync
             if fallback:
                 try:
