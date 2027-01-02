@@ -5,6 +5,8 @@ import io
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -309,6 +311,49 @@ def instagram_photos_sync(url: str) -> tuple[str, list[str]] | None:
     if not images:
         return None
     return "Instagram", images
+
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def gallery_photos_sync(url: str, temp_dir: str, limit: int = 10) -> tuple[str, list[str]] | None:
+    """Universal photo fallback using gallery-dl (no shell, bounded count & time)."""
+    cmd = [
+        sys.executable,
+        "-m",
+        "gallery_dl",
+        "--dest",
+        temp_dir,
+        "--range",
+        f"1-{limit}",
+        "--no-mtime",
+        "--no-part",
+        url,
+    ]
+    try:
+        subprocess.run(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    images: list[str] = []
+    for root, _, files in os.walk(temp_dir):
+        for name in sorted(files):
+            if name.lower().endswith(IMAGE_EXTENSIONS):
+                images.append(os.path.join(root, name))
+                if len(images) >= limit:
+                    break
+        if len(images) >= limit:
+            break
+    if not images:
+        return None
+    host = (urllib.parse.urlsplit(url).hostname or "Photo").removeprefix("www.")
+    return host, images
 
 
 def failure_reason(error: Exception) -> str:

@@ -520,6 +520,37 @@ async def process_link(message: Message, url: str, lang: str) -> None:
                 return
             except Exception as send_err:
                 logging.warning("Failed to send photos for %s: %s", url, send_err)
+        if isinstance(e, yt_dlp.utils.DownloadError):
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
+                try:
+                    gallery = await asyncio.wait_for(
+                        asyncio.to_thread(media.gallery_photos_sync, url, temp_dir), 35
+                    )
+                except Exception as gallery_err:
+                    logging.warning("gallery-dl fallback failed for %s: %s", url, gallery_err)
+                    gallery = None
+                if gallery:
+                    title, paths = gallery
+                    caption = f"🖼 {title[:950]}\n\n@Lyuboy_yuklabot"
+                    try:
+                        if len(paths) == 1:
+                            await message.answer_photo(FSInputFile(paths[0]), caption=caption)
+                        else:
+                            group = [
+                                InputMediaPhoto(
+                                    media=FSInputFile(p),
+                                    caption=caption if idx == 0 else None,
+                                )
+                                for idx, p in enumerate(paths[:10])
+                            ]
+                            await message.answer_media_group(group)
+                        try:
+                            await status.delete()
+                        except Exception:
+                            pass
+                        return
+                    except Exception as send_err:
+                        logging.warning("Failed to send gallery-dl photos for %s: %s", url, send_err)
         logging.warning("yt-dlp could not read %s: %s", url, e)
         await safe_edit(status, TEXTS[lang][media.failure_reason(e)])
         return
